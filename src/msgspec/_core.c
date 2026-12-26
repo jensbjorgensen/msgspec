@@ -3860,19 +3860,24 @@ typenode_collect_constraints(
         }
     }
     else if (kind == CK_FLOAT) {
+        /* gt/ge and lt/le share a slot, so only one bit of each pair may be set */
         if (constraints->gt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GE;
             state->types |= MS_CONSTR_FLOAT_GT;
             if (!_constr_as_f64(constraints->gt, &(state->c_float_min), 1)) return -1;
         }
         else if (constraints->ge != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GT;
             state->types |= MS_CONSTR_FLOAT_GE;
             if (!_constr_as_f64(constraints->ge, &(state->c_float_min), 0)) return -1;
         }
         if (constraints->lt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LE;
             state->types |= MS_CONSTR_FLOAT_LT;
             if (!_constr_as_f64(constraints->lt, &(state->c_float_max), -1)) return -1;
         }
         else if (constraints->le != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LT;
             state->types |= MS_CONSTR_FLOAT_LE;
             if (!_constr_as_f64(constraints->le, &(state->c_float_max), 0)) return -1;
         }
@@ -4106,23 +4111,10 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
         if (temp == NULL) goto error;
         out->details[e_ind++].pointer = temp;
     }
-    if (state->array_el_obj != NULL) {
-        if (has_fixtuple) {
-            out->details[e_ind++].py_ssize_t = fixtuple_size;
-
-            for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
-                TypeNode *temp = TypeNode_Convert_inner(
-                    PyTuple_GET_ITEM(state->array_el_obj, i), state->build
-                );
-                if (temp == NULL) goto error;
-                out->details[e_ind++].pointer = temp;
-            }
-        }
-        else {
-            TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
-            if (temp == NULL) goto error;
-            out->details[e_ind++].pointer = temp;
-        }
+    if (state->array_el_obj != NULL && !has_fixtuple) {
+        TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
+        if (temp == NULL) goto error;
+        out->details[e_ind++].pointer = temp;
     }
     if (state->types & MS_CONSTR_INT_MIN) {
         out->details[e_ind++].i64 = state->c_int_min;
@@ -4165,6 +4157,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
     }
     if (state->types & MS_CONSTR_MAP_MAX_LENGTH) {
         out->details[e_ind++].py_ssize_t = state->c_map_max_length;
+    }
+    if (has_fixtuple) {
+        out->details[e_ind++].py_ssize_t = fixtuple_size;
+
+        for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
+            TypeNode *temp = TypeNode_Convert_inner(
+                PyTuple_GET_ITEM(state->array_el_obj, i), state->build
+            );
+            if (temp == NULL) goto error;
+            out->details[e_ind++].pointer = temp;
+        }
     }
     return (TypeNode *)out;
 
@@ -5800,17 +5803,32 @@ Struct_setattro_frozen(PyObject *self, PyObject *key, PyObject *value) {
     return -1;
 }
 
+/* A struct holding only scalars may be untracked, so start tracking it once a
+ * container is stored in one of its fields. */
+static MS_INLINE void
+Struct_maybe_track(PyObject *self, PyObject *value) {
+    if (
+        MS_OBJECT_IS_GC(self) &&
+        !MS_IS_TRACKED(self) &&
+        MS_MAYBE_TRACKED(value)
+    ) {
+#ifdef Py_GIL_DISABLED
+        /* `PyObject_GC_Track` aborts if the object is already tracked, so check
+         * again with the lock held: another thread may have tracked it. */
+        Py_BEGIN_CRITICAL_SECTION(self);
+        if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
+        Py_END_CRITICAL_SECTION();
+#else
+        PyObject_GC_Track(self);
+#endif
+    }
+}
+
 /* setattr for frozen=False types */
 static int
 Struct_setattro_default(PyObject *self, PyObject *key, PyObject *value) {
     if (PyObject_GenericSetAttr(self, key, value) < 0) return -1;
-    if (
-        value != NULL &&
-        MS_OBJECT_IS_GC(self) &&
-        !MS_IS_TRACKED(self) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(self);
+    if (value != NULL) Struct_maybe_track(self, value);
     return 0;
 }
 
@@ -7196,7 +7214,7 @@ StructMeta_new_inner(
     }
     else if (
         ((PyTypeObject *)cls)->tp_setattro == Struct_setattro_frozen ||
-        ((PyTypeObject *)cls)->tp_setattro == PyObject_GenericSetAttr
+        ((PyTypeObject *)cls)->tp_setattro == PyBaseObject_Type.tp_setattro
     ) {
         /* Only set non-frozen __setattr__ if it hasn't been defined by the
          * user. All structs will inherit `Struct_setattro_default` from the
@@ -8784,8 +8802,16 @@ Struct_copy(PyObject *self, PyObject *args)
         Struct_set_index(res, i, val);
     }
     /* If self is tracked, then copy is tracked */
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self)) {
+#ifdef Py_GIL_DISABLED
+        /* Another thread may have stored a container in self but not started
+         * tracking self yet, so check the copied values as well. */
+        for (i = 0; i < nfields; i++) {
+            if (MS_MAYBE_TRACKED(Struct_get_index_noerror(res, i))) return res;
+        }
+#endif
         PyObject_GC_UnTrack(res);
+    }
     return res;
 error:
     Py_DECREF(res);
@@ -9127,14 +9153,7 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
-    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
-     * untracked, so start tracking it once it holds a container. */
-    if (
-        MS_OBJECT_IS_GC(obj) &&
-        !MS_IS_TRACKED(obj) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(obj);
+    Struct_maybe_track(obj, value);
     Py_RETURN_NONE;
 }
 
@@ -10110,7 +10129,7 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     if (fields == NULL) return NULL;
     if (MS_LIKELY(
         PyDict_CheckExact(fields) &&
-        type->tp_getattro == PyObject_GenericGetAttr
+        type->tp_getattro == PyBaseObject_Type.tp_getattro
     )) {
         return fields;
     }
@@ -10134,8 +10153,11 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
     iter->fields_pos = 0;
     iter->dict_pos = 0;
     iter->fastpath = false;
+    /* Compare against the slots of PyBaseObject_Type rather than PyAPI_FUNC
+     * addresses: on MinGW those are linker import thunks, not the real
+     * functions in libpython. */
     iter->standard_getattr = (
-        Py_TYPE(obj)->tp_getattro == PyObject_GenericGetAttr
+        Py_TYPE(obj)->tp_getattro == PyBaseObject_Type.tp_getattro
     );
     if (iter->standard_getattr) {
         iter->dict = PyObject_GenericGetDict(obj, NULL);
